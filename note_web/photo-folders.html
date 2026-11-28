@@ -1,0 +1,530 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>相片資料夾</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;font-family:system-ui,sans-serif;background:#f4f4f4;color:#222}
+body{display:flex;flex-direction:column;height:100vh;height:100dvh}
+#top{display:flex;align-items:center;gap:8px;padding:8px;background:#fff;border-bottom:1px solid #ddd;flex:none}
+#top h1{flex:1;font-size:18px;margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+button{font:inherit;font-size:15px;padding:8px 12px;border:1px solid #bbb;border-radius:8px;background:#fff;color:#222;cursor:pointer;min-height:40px}
+button.primary,button.active{background:#1a73e8;color:#fff;border-color:#1a73e8}
+button.danger{color:#c62828}
+button:disabled{opacity:.4;cursor:default}
+#app{flex:1;overflow:auto;min-height:0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:12px;padding:12px}
+.card{background:#fff;border:1px solid #ddd;border-radius:10px;overflow:hidden;display:flex;flex-direction:column}
+.thumb{aspect-ratio:1;width:100%;object-fit:cover;display:block;background:#ddd;cursor:pointer}
+.ficon{aspect-ratio:3/2;display:flex;align-items:center;justify-content:center;font-size:20px;color:#1a73e8;background:#e8eefc;cursor:pointer}
+.meta{padding:8px}
+.name{font-weight:600;word-break:break-all}
+.sub{color:#666;font-size:13px}
+.acts{display:flex;flex-wrap:wrap;gap:4px;padding:0 8px 8px}
+.acts button{padding:4px 8px;min-height:32px;font-size:13px}
+.empty{padding:32px;text-align:center;color:#666}
+.hidden{display:none}
+#app.editor{display:flex;flex-direction:column;overflow:hidden}
+.toolbar{display:flex;gap:6px;align-items:center;padding:6px 8px;background:#fff;border-bottom:1px solid #ddd;overflow-x:auto;flex:none}
+.toolbar>*{flex:none}
+.sep{width:1px;height:28px;background:#ddd}
+.sw{width:32px;height:32px;min-height:0;border-radius:50%;border:2px solid #fff;box-shadow:0 0 0 1px #999;padding:0}
+.sw.active{box-shadow:0 0 0 3px #1a73e8}
+.toolbar label{display:flex;align-items:center;gap:4px;font-size:14px}
+.stage{flex:1;position:relative;min-height:0;background:#333;overflow:hidden}
+.stage canvas{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+</style>
+</head>
+<body>
+<header id="top"></header>
+<main id="app"></main>
+<script>
+'use strict';
+const COLORS = ['#000000', '#e53935', '#1e88e5', '#43a047', '#fdd835', '#ffffff'];
+const $top = document.getElementById('top');
+const $app = document.getElementById('app');
+const uid = () => crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2);
+
+// ---------- DOM helpers ----------
+function h(tag, props, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k === 'class') el.className = v;
+    else if (k in el) el[k] = v;
+    else el.setAttribute(k, v);
+  }
+  el.append(...kids.flat().filter(x => x != null && x !== false));
+  return el;
+}
+const go = hash => { location.hash = hash; };
+function setTop(title, backHash, actions = []) {
+  $top.replaceChildren(
+    ...(backHash ? [h('button', { onclick: () => go(backHash) }, '返回')] : []),
+    h('h1', {}, title),
+    ...actions);
+}
+function askName(title, init = '') {
+  const v = prompt(title, init);
+  if (v === null) return null;
+  const t = v.trim();
+  if (!t) { alert('名稱不可為空'); return null; }
+  return t;
+}
+function download(blob, name) {
+  const u = URL.createObjectURL(blob);
+  const a = h('a', { href: u, download: name });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(u), 10000);
+}
+function stamp(d = new Date()) {
+  const p = n => String(n).padStart(2, '0');
+  return `IMG_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+const toBlob = (canvas, type, q) => new Promise((res, rej) =>
+  canvas.toBlob(b => b ? res(b) : rej(new Error('toBlob 失敗')), type, q));
+
+// ---------- IndexedDB ----------
+let dbPromise;
+function openDB() {
+  if (!dbPromise) dbPromise = new Promise((res, rej) => {
+    const r = indexedDB.open('photoFolders', 1);
+    r.onupgradeneeded = () => {
+      const d = r.result;
+      d.createObjectStore('folders', { keyPath: 'id' });
+      d.createObjectStore('photos', { keyPath: 'id' }).createIndex('folderId', 'folderId');
+    };
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+  return dbPromise;
+}
+// Resolves on transaction complete (data durable) with the result of the request fn returns.
+function run(stores, mode, fn) {
+  return openDB().then(d => new Promise((res, rej) => {
+    const t = d.transaction(stores, mode);
+    let out;
+    const r = fn(t);
+    if (r) r.onsuccess = () => { out = r.result; };
+    t.oncomplete = () => res(out);
+    t.onerror = () => rej(t.error);
+    t.onabort = () => rej(t.error || new Error('交易中止'));
+  }));
+}
+const dbGet = (s, k) => run(s, 'readonly', t => t.objectStore(s).get(k));
+const dbPut = (s, v) => run(s, 'readwrite', t => t.objectStore(s).put(v));
+const dbDelete = (s, k) => run(s, 'readwrite', t => t.objectStore(s).delete(k));
+const dbAll = (s, index, key) => run(s, 'readonly', t => {
+  const st = t.objectStore(s);
+  return index ? st.index(index).getAll(key) : st.getAll();
+});
+const dbCount = folderId => run('photos', 'readonly', t => t.objectStore('photos').index('folderId').count(folderId));
+const dbDeleteFolder = id => run(['folders', 'photos'], 'readwrite', t => {
+  t.objectStore('folders').delete(id);
+  const ps = t.objectStore('photos');
+  const c = ps.index('folderId').openKeyCursor(IDBKeyRange.only(id));
+  c.onsuccess = () => {
+    const cur = c.result;
+    if (cur) { ps.delete(cur.primaryKey); cur.continue(); }
+  };
+});
+
+// ---------- Router ----------
+let routeTok = 0, disposers = [], leaveGuard = null, dirtyCheck = null, curHash = '';
+function cleanup() {
+  for (const d of disposers.splice(0)) { try { d(); } catch (e) { console.error(e); } }
+  leaveGuard = null;
+  dirtyCheck = null;
+}
+async function route() {
+  const tok = ++routeTok;
+  cleanup();
+  curHash = location.hash || '#/';
+  try {
+    let m;
+    if ((m = curHash.match(/^#\/f\/([^/]+)$/))) await showFolder(decodeURIComponent(m[1]), tok);
+    else if ((m = curHash.match(/^#\/p\/([^/]+)$/))) await showEditor(decodeURIComponent(m[1]), tok);
+    else await showFolders(tok);
+  } catch (err) {
+    console.error(err);
+    alert('錯誤：' + (err && err.message || err));
+  }
+}
+// Phones have no console: surface uncaught errors (async button handlers included).
+const showErr = (where, e) => alert(`錯誤（${where}）：${e && (e.name ? e.name + ': ' : '') + (e.message || e) || e}`);
+window.addEventListener('error', e => showErr('error', e.error || e.message));
+window.addEventListener('unhandledrejection', e => showErr('promise', e.reason));
+window.addEventListener('hashchange', () => {
+  if (leaveGuard && !leaveGuard()) { history.pushState(null, '', curHash); return; }
+  route();
+});
+window.addEventListener('beforeunload', e => {
+  if (dirtyCheck && dirtyCheck()) { e.preventDefault(); e.returnValue = ''; }
+});
+
+// ---------- Folder list ----------
+async function showFolders(tok) {
+  const folders = (await dbAll('folders')).sort((a, b) => a.createdAt - b.createdAt);
+  const counts = await Promise.all(folders.map(f => dbCount(f.id)));
+  if (tok !== routeTok) return;
+  setTop('相片資料夾', null, [h('button', { class: 'primary', onclick: newFolder }, '新增資料夾')]);
+  $app.className = '';
+  $app.replaceChildren(folders.length
+    ? h('div', { class: 'grid' }, folders.map((f, i) => h('div', { class: 'card' },
+        h('div', { class: 'ficon', onclick: () => go('#/f/' + f.id) }, `${counts[i]} 張`),
+        h('div', { class: 'meta' }, h('div', { class: 'name' }, f.name)),
+        h('div', { class: 'acts' },
+          h('button', { onclick: () => go('#/f/' + f.id) }, '開啟'),
+          h('button', { onclick: () => renameFolder(f) }, '重新命名'),
+          h('button', { class: 'danger', onclick: () => deleteFolder(f, counts[i]) }, '刪除')))))
+    : h('div', { class: 'empty' }, '尚無資料夾，按「新增資料夾」建立。'));
+}
+async function newFolder() {
+  const name = askName('資料夾名稱');
+  if (!name) return;
+  await dbPut('folders', { id: uid(), name, createdAt: Date.now() });
+  route();
+}
+async function renameFolder(f) {
+  const name = askName('重新命名資料夾', f.name);
+  if (!name) return;
+  await dbPut('folders', { ...f, name });
+  route();
+}
+async function deleteFolder(f, count) {
+  if (!confirm(`刪除資料夾「${f.name}」及其中 ${count} 張相片？`)) return;
+  await dbDeleteFolder(f.id);
+  route();
+}
+
+// ---------- Folder view ----------
+async function toJpeg(file) {
+  const bmp = await createImageBitmap(file);
+  const c = document.createElement('canvas');
+  c.width = bmp.width;
+  c.height = bmp.height;
+  c.getContext('2d').drawImage(bmp, 0, 0);
+  bmp.close();
+  return toBlob(c, 'image/jpeg', 0.9);
+}
+async function addPhoto(folderId, file) {
+  const blob = file.type === 'image/jpeg' ? file : await toJpeg(file);
+  await dbPut('photos', { id: uid(), folderId, name: stamp(), blob, strokes: [], createdAt: Date.now() });
+}
+async function showFolder(fid, tok) {
+  const folder = await dbGet('folders', fid);
+  if (tok !== routeTok) return;
+  if (!folder) { location.replace('#/'); return; }
+  const photos = (await dbAll('photos', 'folderId', fid)).sort((a, b) => a.createdAt - b.createdAt);
+  if (tok !== routeTok) return;
+
+  const input = h('input', { type: 'file', accept: 'image/jpeg,image/*', class: 'hidden' });
+  input.setAttribute('capture', 'environment');
+  input.addEventListener('change', async () => {
+    const f = input.files && input.files[0];
+    input.value = '';
+    if (!f) return;
+    try { await addPhoto(fid, f); } catch (err) { alert('無法加入相片：' + err.message); }
+    route();
+  });
+  setTop(folder.name, '#/', [h('button', { class: 'primary', onclick: () => input.click() }, '拍照'), input]);
+
+  $app.className = '';
+  $app.replaceChildren(photos.length
+    ? h('div', { class: 'grid' }, photos.map(p => {
+        const u = URL.createObjectURL(p.blob);
+        disposers.push(() => URL.revokeObjectURL(u));
+        const n = (p.strokes || []).length;
+        return h('div', { class: 'card' },
+          h('img', { class: 'thumb', src: u, alt: p.name, loading: 'lazy', decoding: 'async', onclick: () => go('#/p/' + p.id) }),
+          h('div', { class: 'meta' },
+            h('div', { class: 'name' }, p.name),
+            h('div', { class: 'sub' }, n ? `${n} 筆標註` : '無標註')),
+          h('div', { class: 'acts' },
+            h('button', { onclick: () => go('#/p/' + p.id) }, '開啟'),
+            h('button', { onclick: () => renamePhoto(p) }, '重新命名'),
+            h('button', { onclick: () => download(p.blob, p.name + '.jpg') }, '下載原圖'),
+            h('button', { class: 'danger', onclick: () => deletePhoto(p) }, '刪除')));
+      }))
+    : h('div', { class: 'empty' }, '此資料夾沒有相片，按「拍照」加入。'));
+}
+async function renamePhoto(p) {
+  const name = askName('重新命名相片', p.name);
+  if (!name) return;
+  await dbPut('photos', { ...p, name });
+  route();
+}
+async function deletePhoto(p) {
+  if (!confirm(`刪除相片「${p.name}」？`)) return;
+  await dbDelete('photos', p.id);
+  route();
+}
+
+// ---------- Editor ----------
+// Pressure 0..1 -> width factor; 0.5 (mouse/touch default) -> 1.0.
+const pf = p => 0.25 + 1.5 * p;
+function drawStroke(c, s) {
+  const pts = s.points;
+  if (!pts.length) return;
+  c.save();
+  c.lineCap = 'round';
+  c.lineJoin = 'round';
+  c.strokeStyle = c.fillStyle = s.color;
+  if (s.tool === 'highlighter') {
+    // One path so overlapping segments do not stack alpha; width uses mean pressure.
+    let m = 0;
+    for (const p of pts) m += pf(p[2]);
+    c.globalAlpha = 0.35;
+    c.globalCompositeOperation = 'multiply';
+    c.lineWidth = s.width * 3 * m / pts.length;
+    c.beginPath();
+    c.moveTo(pts[0][0], pts[0][1]);
+    if (pts.length === 1) c.lineTo(pts[0][0] + 0.01, pts[0][1]);
+    for (let i = 1; i < pts.length; i++) c.lineTo(pts[i][0], pts[i][1]);
+    c.stroke();
+  } else if (pts.length === 1) {
+    c.beginPath();
+    c.arc(pts[0][0], pts[0][1], s.width * pf(pts[0][2]) / 2, 0, Math.PI * 2);
+    c.fill();
+  } else {
+    for (let i = 1; i < pts.length; i++) {
+      const a = pts[i - 1], b = pts[i];
+      c.lineWidth = s.width * pf((a[2] + b[2]) / 2);
+      c.beginPath();
+      c.moveTo(a[0], a[1]);
+      c.lineTo(b[0], b[1]);
+      c.stroke();
+    }
+  }
+  c.restore();
+}
+
+async function showEditor(id, tok) {
+  const photo = await dbGet('photos', id);
+  if (tok !== routeTok) return;
+  if (!photo) { location.replace('#/'); return; }
+  const url = URL.createObjectURL(photo.blob);
+  disposers.push(() => URL.revokeObjectURL(url));
+  const img = new Image();
+  img.src = url;
+  await img.decode();
+  if (tok !== routeTok) return;
+  const iw = img.naturalWidth, ih = img.naturalHeight;
+
+  let strokes = photo.strokes || [], undo = [], redo = [], dirty = false;
+  let tool = 'pen', color = COLORS[0], width = 6;
+  let dpr = 1, cw = 0, ch = 0, fit = 1, zoom = 1, tx = 0, ty = 0;
+  const scale = () => fit * zoom;
+  leaveGuard = () => !dirty || confirm('標註尚未儲存，確定離開？');
+  dirtyCheck = () => dirty;
+
+  const canvas = h('canvas');
+  const ctx = canvas.getContext('2d');
+  const stage = h('div', { class: 'stage' }, canvas);
+
+  const toolBtns = {
+    pen: h('button', { onclick: () => { tool = 'pen'; syncUI(); } }, '筆'),
+    highlighter: h('button', { onclick: () => { tool = 'highlighter'; syncUI(); } }, '螢光筆'),
+    eraser: h('button', { onclick: () => { tool = 'eraser'; syncUI(); } }, '橡皮擦'),
+  };
+  const swatches = COLORS.map(c => h('button', {
+    class: 'sw', style: `background:${c}`, 'data-c': c, title: c,
+    onclick: () => { color = c; if (tool === 'eraser') tool = 'pen'; syncUI(); },
+  }));
+  const wLabel = h('span');
+  const slider = h('input', { type: 'range', min: 2, max: 40, value: width, oninput: () => { width = +slider.value; syncUI(); } });
+  const undoBtn = h('button', { onclick: () => {
+    if (!undo.length) return;
+    redo.push(strokes); strokes = undo.pop(); dirty = true; syncUI(); schedule();
+  } }, '復原');
+  const redoBtn = h('button', { onclick: () => {
+    if (!redo.length) return;
+    undo.push(strokes); strokes = redo.pop(); dirty = true; syncUI(); schedule();
+  } }, '重做');
+  const clearBtn = h('button', { class: 'danger', onclick: () => {
+    if (strokes.length && confirm('清除全部標註？')) commit([]);
+  } }, '清除');
+  const saveBtn = h('button', { onclick: async () => {
+    try {
+      await dbPut('photos', { ...photo, strokes });
+      dirty = false;
+      syncUI();
+    } catch (err) { alert('儲存失敗：' + err.message); }
+  } });
+  const exportBtn = h('button', { onclick: async () => {
+    try {
+      const c = document.createElement('canvas');
+      c.width = iw;
+      c.height = ih;
+      const x = c.getContext('2d');
+      x.drawImage(img, 0, 0);
+      for (const s of strokes) drawStroke(x, s);
+      download(await toBlob(c, 'image/jpeg', 0.92), photo.name + '.jpg');
+    } catch (err) { alert('匯出失敗：' + err.message); }
+  } }, '匯出 JPG');
+
+  setTop(photo.name, '#/f/' + photo.folderId, [saveBtn, exportBtn]);
+  $app.className = 'editor';
+  $app.replaceChildren(
+    h('div', { class: 'toolbar' },
+      Object.values(toolBtns), h('span', { class: 'sep' }), swatches, h('span', { class: 'sep' }),
+      h('label', {}, '粗細', slider, wLabel), h('span', { class: 'sep' }),
+      undoBtn, redoBtn, clearBtn),
+    stage);
+
+  function syncUI() {
+    for (const [k, b] of Object.entries(toolBtns)) b.classList.toggle('active', k === tool);
+    for (const b of swatches) b.classList.toggle('active', b.dataset.c === color);
+    wLabel.textContent = width;
+    undoBtn.disabled = !undo.length;
+    redoBtn.disabled = !redo.length;
+    clearBtn.disabled = !strokes.length;
+    saveBtn.textContent = dirty ? '儲存 *' : '儲存';
+    saveBtn.classList.toggle('primary', dirty);
+  }
+  function commit(next) {
+    undo.push(strokes);
+    if (undo.length > 50) undo.shift();
+    redo = [];
+    strokes = next;
+    dirty = true;
+    syncUI();
+    schedule();
+  }
+
+  let cur = null, curId = null;
+  function draw() {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = '#333';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    const s = scale() * dpr;
+    ctx.setTransform(s, 0, 0, s, tx * dpr, ty * dpr);
+    ctx.drawImage(img, 0, 0);
+    for (const st of strokes) drawStroke(ctx, st);
+    if (cur) drawStroke(ctx, cur);
+  }
+  let raf = 0;
+  function schedule() { if (!raf) raf = requestAnimationFrame(() => { raf = 0; draw(); }); }
+  disposers.push(() => cancelAnimationFrame(raf));
+
+  // Keeps the image point at the stage center fixed across resizes/orientation changes.
+  function resize() {
+    const r = stage.getBoundingClientRect();
+    if (!r.width || !r.height) return;
+    const first = !cw;
+    let cx = iw / 2, cy = ih / 2;
+    if (!first) { cx = (cw / 2 - tx) / scale(); cy = (ch / 2 - ty) / scale(); }
+    dpr = window.devicePixelRatio || 1;
+    cw = r.width;
+    ch = r.height;
+    canvas.width = Math.round(cw * dpr);
+    canvas.height = Math.round(ch * dpr);
+    fit = Math.min(cw / iw, ch / ih);
+    tx = cw / 2 - cx * scale();
+    ty = ch / 2 - cy * scale();
+    draw();
+  }
+  const ro = new ResizeObserver(resize);
+  ro.observe(stage);
+  disposers.push(() => ro.disconnect());
+
+  // ----- Pointer input -----
+  const pointers = new Map();
+  let pinch = null, erasing = null, locked = false;
+  const r1 = v => Math.round(v * 10) / 10;
+  const pr = e => e.pointerType === 'pen' ? Math.round((e.pressure || 0.5) * 100) / 100 : 0.5;
+  const toImg = (x, y) => [(x - tx) / scale(), (y - ty) / scale()];
+  const touchPts = () => [...pointers.values()].filter(p => p.type === 'touch');
+  const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  const mid = (a, b) => [(a.x + b.x) / 2, (a.y + b.y) / 2];
+
+  function eraseAt(x, y) {
+    const [ix, iy] = toImg(x, y);
+    const rad = width / scale() / 2;
+    const keep = strokes.filter(s => !s.points.some(p => Math.hypot(p[0] - ix, p[1] - iy) <= rad));
+    if (keep.length === strokes.length) return;
+    if (!erasing.committed) { erasing.committed = true; commit(keep); }  // one undo step per gesture
+    else { strokes = keep; syncUI(); schedule(); }
+  }
+
+  canvas.addEventListener('contextmenu', e => e.preventDefault());
+  canvas.addEventListener('pointerdown', e => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    canvas.setPointerCapture(e.pointerId);
+    const r = canvas.getBoundingClientRect();
+    const x = e.clientX - r.left, y = e.clientY - r.top;
+    pointers.set(e.pointerId, { x, y, type: e.pointerType });
+    if (e.pointerType === 'touch') {
+      const t = touchPts();
+      if (t.length === 2) {
+        if (cur && pointers.get(curId)?.type === 'touch') { cur = null; curId = null; }
+        erasing = null;
+        locked = true;
+        pinch = { d0: dist(t[0], t[1]) || 1, m0: mid(t[0], t[1]), z0: zoom, tx0: tx, ty0: ty };
+        schedule();
+        return;
+      }
+    }
+    if (locked || pointers.size > 1) return;
+    if (tool === 'eraser') { erasing = { id: e.pointerId, committed: false }; eraseAt(x, y); return; }
+    const [ix, iy] = toImg(x, y);
+    cur = { tool, color, width: Math.round(width / scale() * 100) / 100, points: [[r1(ix), r1(iy), pr(e)]] };
+    curId = e.pointerId;
+    schedule();
+  });
+  canvas.addEventListener('pointermove', e => {
+    const p = pointers.get(e.pointerId);
+    if (!p) return;
+    const r = canvas.getBoundingClientRect();
+    p.x = e.clientX - r.left;
+    p.y = e.clientY - r.top;
+    if (pinch) {
+      const t = touchPts();
+      if (p.type !== 'touch' || t.length < 2) return;
+      const s0 = fit * pinch.z0;
+      const ix = (pinch.m0[0] - pinch.tx0) / s0, iy = (pinch.m0[1] - pinch.ty0) / s0;
+      zoom = Math.min(8, Math.max(0.5, pinch.z0 * dist(t[0], t[1]) / pinch.d0));
+      const m = mid(t[0], t[1]);
+      tx = m[0] - ix * scale();
+      ty = m[1] - iy * scale();
+      schedule();
+      return;
+    }
+    if (erasing && erasing.id === e.pointerId) { eraseAt(p.x, p.y); return; }
+    if (cur && curId === e.pointerId) {
+      const co = e.getCoalescedEvents ? e.getCoalescedEvents() : [];
+      for (const ce of co.length ? co : [e]) {
+        const [ix, iy] = toImg(ce.clientX - r.left, ce.clientY - r.top);
+        cur.points.push([r1(ix), r1(iy), pr(ce)]);
+      }
+      schedule();
+    }
+  });
+  function end(e) {
+    if (!pointers.has(e.pointerId)) return;
+    pointers.delete(e.pointerId);
+    if (cur && curId === e.pointerId) {
+      const s = cur;
+      cur = null;
+      curId = null;
+      commit([...strokes, s]);
+    }
+    if (erasing && erasing.id === e.pointerId) erasing = null;
+    if (pinch && touchPts().length < 2) pinch = null;
+    if (!pointers.size) locked = false;
+  }
+  canvas.addEventListener('pointerup', end);
+  canvas.addEventListener('pointercancel', end);
+
+  syncUI();
+}
+
+if (!location.hash) history.replaceState(null, '', '#/');
+route();
+</script>
+</body>
+</html>
